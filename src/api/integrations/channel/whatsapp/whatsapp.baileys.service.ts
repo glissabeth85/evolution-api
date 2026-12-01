@@ -1,4 +1,10 @@
-import { getCollectionsDto } from '@api/dto/business.dto';
+import {
+  DeleteProductsDto,
+  getCollectionsDto,
+  OrderDetailsDto,
+  ProductDto,
+  UpdateProductDto,
+} from '@api/dto/business.dto';
 import { OfferCallDto } from '@api/dto/call.dto';
 import {
   ArchiveChatDto,
@@ -5023,6 +5029,61 @@ export class BaileysStartupService extends ChannelStartupService {
       return result.collections;
     } catch (error) {
       throw new InternalServerErrorException('Error getCatalog', error.toString());
+    }
+  }
+
+  // Catalog management. Uses Baileys' undocumented w:biz:catalog queries: the connected number must be a
+  // WhatsApp Business account with a catalog. New products go through Meta review before customers see them.
+  private toProductPayload(data: ProductDto) {
+    return {
+      name: data.name,
+      description: data.description,
+      price: data.price,
+      currency: data.currency,
+      retailerId: data.retailerId,
+      url: data.url,
+      isHidden: data.isHidden,
+      images: (data.images ?? []).map((url) => ({ url })),
+    };
+  }
+
+  private catalogError(action: string, error: any): never {
+    this.logger.error([`Error ${action}`, error?.message]);
+    throw new BadRequestException(`Error ${action}: ${error?.message ?? error}`);
+  }
+
+  public async createProduct(data: ProductDto) {
+    try {
+      return await this.client.productCreate({
+        ...this.toProductPayload(data),
+        originCountryCode: data.originCountryCode,
+      });
+    } catch (error) {
+      this.catalogError('creating product', error);
+    }
+  }
+
+  public async updateProduct(data: UpdateProductDto) {
+    try {
+      return await this.client.productUpdate(data.productId, this.toProductPayload(data));
+    } catch (error) {
+      this.catalogError('updating product', error);
+    }
+  }
+
+  public async deleteProducts(data: DeleteProductsDto) {
+    try {
+      return await this.client.productDelete(data.productIds);
+    } catch (error) {
+      this.catalogError('deleting products', error);
+    }
+  }
+
+  public async getOrderDetails(data: OrderDetailsDto) {
+    try {
+      return await this.client.getOrderDetails(data.orderId, data.token);
+    } catch (error) {
+      this.catalogError('fetching order details', error);
     }
   }
 
