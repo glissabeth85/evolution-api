@@ -21,17 +21,27 @@ export class ProductDto {
   price: number;
   /** ISO 4217 code, e.g. "UYU", "USD". */
   currency: string;
-  /** Public image URLs; Baileys downloads them and uploads them to WhatsApp. */
+  /** Public image URLs (max 5 MB each). Evolution downloads them, converts them to JPEG and uploads them to WhatsApp. */
   images?: string[];
   retailerId?: string;
+  /** Product link shown on the product page (e.g. your web shop). Sent via a patched Baileys (`<url>` tag). */
   url?: string;
   isHidden?: boolean;
   /** ISO country code of origin; omit for "exempt". */
   originCountryCode?: string;
 }
 
-export class UpdateProductDto extends ProductDto {
+/** Partial update: only the fields sent are changed. Images, when sent, replace the current ones. */
+export class UpdateProductDto {
   productId: string;
+  name?: string;
+  description?: string;
+  price?: number;
+  currency?: string;
+  images?: string[];
+  retailerId?: string;
+  url?: string;
+  isHidden?: boolean;
 }
 
 export class DeleteProductsDto {

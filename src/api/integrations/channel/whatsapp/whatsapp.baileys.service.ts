@@ -88,6 +88,7 @@ import { createId as cuid } from '@paralleldrive/cuid2';
 import { Instance, Message } from '@prisma/client';
 import { createJid } from '@utils/createJid';
 import { fetchLatestWaWebVersion } from '@utils/fetchLatestWaWebVersion';
+import { fetchPublicImage } from '@utils/fetchPublicImage';
 import { makeProxyAgent, makeProxyAgentUndici } from '@utils/makeProxyAgent';
 import { getOnWhatsappCache, saveOnWhatsappCache } from '@utils/onWhatsappCache';
 import { status } from '@utils/renderStatus';
@@ -115,6 +116,7 @@ import makeWASocket, {
   GetCatalogOptions,
   getContentType,
   getDevice,
+  getUrlFromDirectPath,
   GroupMetadata,
   isJidBroadcast,
   isJidGroup,
@@ -145,11 +147,12 @@ import { createHash } from 'crypto';
 import EventEmitter2 from 'eventemitter2';
 import ffmpeg from 'fluent-ffmpeg';
 import FormData from 'form-data';
+import { promises as fsPromises } from 'fs';
 import Long from 'long';
 import mimeTypes from 'mime-types';
 import NodeCache from 'node-cache';
 import cron from 'node-cron';
-import { release } from 'os';
+import { release, tmpdir } from 'os';
 import { join } from 'path';
 import P from 'pino';
 import qrcode, { QRCodeToDataURLOptions } from 'qrcode';
@@ -228,6 +231,23 @@ async function getVideoDuration(input: Buffer | string | Readable): Promise<numb
   const duration = generalTrack.Duration;
 
   return Math.round(parseFloat(duration));
+}
+
+const CATALOG_IMAGE_CONCURRENCY = 3;
+const CATALOG_IMAGE_MAX_SIDE = 2048;
+
+/** Like Promise.all over items.map(fn), but with at most `limit` calls in flight. Keeps the input order. */
+async function mapWithConcurrency<T, R>(items: T[], limit: number, fn: (item: T) => Promise<R>): Promise<R[]> {
+  const results = new Array<R>(items.length);
+  let next = 0;
+  const worker = async () => {
+    while (next < items.length) {
+      const index = next++;
+      results[index] = await fn(items[index]);
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(limit, items.length) }, worker));
+  return results;
 }
 
 export class BaileysStartupService extends ChannelStartupService {
@@ -5034,7 +5054,68 @@ export class BaileysStartupService extends ChannelStartupService {
 
   // Catalog management. Uses Baileys' undocumented w:biz:catalog queries: the connected number must be a
   // WhatsApp Business account with a catalog. New products go through Meta review before customers see them.
-  private toProductPayload(data: ProductDto) {
+
+  /**
+   * Downloads each image ourselves (public hosts only, size/time limits), normalizes it to JPEG and uploads it to
+   * WhatsApp. Baileys would otherwise fetch any URL from this server (SSRF), with no size limit, and its own upload
+   * path writes the temp file without closing it. Returned URLs are on *.whatsapp.net, so Baileys reuses them as-is.
+   *
+   * All images are prepared before anything is uploaded, so one bad URL does not leave orphan uploads, and at most
+   * CATALOG_IMAGE_CONCURRENCY images are decoded at a time to keep memory flat on small servers.
+   */
+  private async uploadProductImages(urls: string[]): Promise<{ url: string }[]> {
+    const images = await mapWithConcurrency(urls, CATALOG_IMAGE_CONCURRENCY, (imageUrl) =>
+      this.prepareProductImage(imageUrl),
+    );
+    return mapWithConcurrency(images, CATALOG_IMAGE_CONCURRENCY, (image) => this.uploadProductImage(image));
+  }
+
+  private async prepareProductImage(imageUrl: string): Promise<Buffer> {
+    try {
+      const raw = await fetchPublicImage(imageUrl);
+      const image = sharp(raw, { limitInputPixels: 40_000_000 });
+      // Reading the header is cheap and also proves the bytes are an image.
+      const { format, width, height, orientation } = await image.metadata();
+      const fitsAsIs =
+        format === 'jpeg' &&
+        width <= CATALOG_IMAGE_MAX_SIDE &&
+        height <= CATALOG_IMAGE_MAX_SIDE &&
+        (!orientation || orientation === 1);
+      if (fitsAsIs) {
+        return raw; // already what WhatsApp wants: skip a lossy re-encode
+      }
+      return await image
+        .rotate()
+        .resize({
+          width: CATALOG_IMAGE_MAX_SIDE,
+          height: CATALOG_IMAGE_MAX_SIDE,
+          fit: 'inside',
+          withoutEnlargement: true,
+        })
+        .jpeg({ quality: 85 })
+        .toBuffer();
+    } catch (error) {
+      throw new BadRequestException(`Invalid product image ${imageUrl}: ${error?.message ?? error}`);
+    }
+  }
+
+  private async uploadProductImage(jpeg: Buffer): Promise<{ url: string }> {
+    const filePath = join(tmpdir(), `catalog-${v4()}.jpg`);
+    await fsPromises.writeFile(filePath, jpeg);
+    try {
+      const { directPath } = await this.client.waUploadToServer(filePath, {
+        mediaType: 'product-catalog-image',
+        fileEncSha256B64: createHash('sha256').update(jpeg).digest('base64'),
+        timeoutMs: 30000,
+      });
+      return { url: getUrlFromDirectPath(directPath) };
+    } finally {
+      await fsPromises.unlink(filePath).catch(() => undefined);
+    }
+  }
+
+  /** Only the fields that were sent; Baileys skips undefined ones. Baileys always needs an images array. */
+  private async toProductPayload(data: Omit<UpdateProductDto, 'productId'>) {
     return {
       name: data.name,
       description: data.description,
@@ -5043,48 +5124,49 @@ export class BaileysStartupService extends ChannelStartupService {
       retailerId: data.retailerId,
       url: data.url,
       isHidden: data.isHidden,
-      images: (data.images ?? []).map((url) => ({ url })),
+      images: data.images?.length ? await this.uploadProductImages(data.images) : [],
     };
   }
 
-  private catalogError(action: string, error: any): never {
-    this.logger.error([`Error ${action}`, error?.message]);
-    throw new BadRequestException(`Error ${action}: ${error?.message ?? error}`);
+  /** Runs a catalog call; our own 400s pass through, anything else is logged and reported as a 400. */
+  private async catalogCall<T>(action: string, call: () => Promise<T>): Promise<T> {
+    try {
+      return await call();
+    } catch (error) {
+      if (error instanceof BadRequestException) {
+        throw error;
+      }
+      this.logger.error([`Error ${action}`, error?.message]);
+      throw new BadRequestException(`Error ${action}: ${error?.message ?? error}`);
+    }
   }
 
   public async createProduct(data: ProductDto) {
-    try {
-      return await this.client.productCreate({
-        ...this.toProductPayload(data),
+    return this.catalogCall('creating product', async () =>
+      this.client.productCreate({
+        ...(await this.toProductPayload(data)),
+        // undefined = "country of origin exempt"
         originCountryCode: data.originCountryCode,
-      });
-    } catch (error) {
-      this.catalogError('creating product', error);
-    }
+      }),
+    );
   }
 
-  public async updateProduct(data: UpdateProductDto) {
-    try {
-      return await this.client.productUpdate(data.productId, this.toProductPayload(data));
-    } catch (error) {
-      this.catalogError('updating product', error);
+  public async updateProduct({ productId, ...changes }: UpdateProductDto) {
+    if (!Object.values(changes).some((value) => value !== undefined)) {
+      throw new BadRequestException('Send at least one field to update');
     }
+    // Partial update: Baileys' type wants every field, but it only serializes the ones that are defined.
+    return this.catalogCall('updating product', async () =>
+      this.client.productUpdate(productId, (await this.toProductPayload(changes)) as any),
+    );
   }
 
   public async deleteProducts(data: DeleteProductsDto) {
-    try {
-      return await this.client.productDelete(data.productIds);
-    } catch (error) {
-      this.catalogError('deleting products', error);
-    }
+    return this.catalogCall('deleting products', () => this.client.productDelete(data.productIds));
   }
 
   public async getOrderDetails(data: OrderDetailsDto) {
-    try {
-      return await this.client.getOrderDetails(data.orderId, data.token);
-    } catch (error) {
-      this.catalogError('fetching order details', error);
-    }
+    return this.catalogCall('fetching order details', () => this.client.getOrderDetails(data.orderId, data.token));
   }
 
   public async fetchMessages(query: Query<Message>) {

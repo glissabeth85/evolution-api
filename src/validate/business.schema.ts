@@ -21,23 +21,32 @@ const productProperties: JSONSchema7['properties'] = {
   description: { type: 'string' },
   price: { type: 'number', minimum: 0 },
   currency: { type: 'string', pattern: '^[A-Z]{3}$' },
-  images: { type: 'array', maxItems: 10, items: { type: 'string', pattern: '^https?://' } },
+  images: { type: 'array', maxItems: 10, uniqueItems: true, items: { type: 'string', pattern: '^https?://' } },
   retailerId: { type: 'string' },
-  url: { type: 'string', pattern: '^https?://' },
+  url: { type: 'string', pattern: '^https?://', maxLength: 2048 },
   isHidden: { type: 'boolean' },
   originCountryCode: { type: 'string', pattern: '^[A-Z]{2}$' },
 };
 
+// Unknown fields are rejected so a misspelled or unsupported field fails loudly instead of being silently dropped.
 export const createProductSchema: JSONSchema7 = {
   type: 'object',
   properties: productProperties,
   required: ['name', 'description', 'price', 'currency'],
+  additionalProperties: false,
 };
+
+// originCountryCode can only be set on creation (Baileys' ProductUpdate omits it).
+const updatableProperties = Object.fromEntries(
+  Object.entries(productProperties).filter(([key]) => key !== 'originCountryCode'),
+) as JSONSchema7['properties'];
 
 export const updateProductSchema: JSONSchema7 = {
   type: 'object',
-  properties: { productId: { type: 'string', minLength: 1 }, ...productProperties },
-  required: ['productId', 'name', 'description', 'price', 'currency'],
+  properties: { productId: { type: 'string', minLength: 1 }, ...updatableProperties },
+  required: ['productId'],
+  minProperties: 2,
+  additionalProperties: false,
 };
 
 export const deleteProductsSchema: JSONSchema7 = {
