@@ -29,7 +29,16 @@ RUN chmod +x ./Docker/scripts/* && dos2unix ./Docker/scripts/*
 
 RUN ./Docker/scripts/generate_database.sh
 
-RUN npm run build
+# Source maps raise build peak memory from ~0.4 GB to ~1.6 GB; off by default so the image
+# builds on small servers. Build with --build-arg TSUP_SOURCEMAP=true to include them.
+ARG TSUP_SOURCEMAP=false
+ENV TSUP_SOURCEMAP=$TSUP_SOURCEMAP
+
+# Type checking (tsc --noEmit) peaks at ~0.8 GB and gets OOM-killed on small servers, cutting the
+# build log with no error. It runs locally/CI via `npm run build`; the image only needs the bundle.
+# Build with --build-arg TYPECHECK=true to type-check inside the image as well.
+ARG TYPECHECK=false
+RUN if [ "$TYPECHECK" = "true" ]; then npm run build; else npx tsup; fi
 
 FROM node:24-alpine AS final
 

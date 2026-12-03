@@ -1650,13 +1650,19 @@ export class BaileysStartupService extends ChannelStartupService {
               continue;
             }
             message.messageId = findMessage.id;
+
+            // Some receipts (e.g. DELIVERY_ACK/READ of our own messages) arrive without remoteJid; the stored
+            // message knows its chat. Without it the MessageUpdate insert fails and aborts the whole event batch.
+            if (!message.remoteJid) {
+              message.remoteJid = (findMessage.key as { remoteJid?: string } | null)?.remoteJid;
+            }
           }
 
           if (update.message === null && update.status === undefined) {
             this.sendDataWebhook(Events.MESSAGES_DELETE, { ...key, status: 'DELETED' });
 
             if (this.configService.get<Database>('DATABASE').SAVE_DATA.MESSAGE_UPDATE)
-              await this.prismaRepository.messageUpdate.create({ data: message });
+              await this.saveMessageUpdate(message);
 
             if (this.configService.get<Chatwoot>('CHATWOOT').ENABLED && this.localChatwoot?.enabled) {
               this.chatwootService.eventWhatsapp(
@@ -1704,12 +1710,15 @@ export class BaileysStartupService extends ChannelStartupService {
           if (this.configService.get<Database>('DATABASE').SAVE_DATA.MESSAGE_UPDATE) {
             // eslint-disable-next-line @typescript-eslint/no-unused-vars
             const { message: _msg, ...messageData } = message;
-            await this.prismaRepository.messageUpdate.create({ data: messageData });
+            await this.saveMessageUpdate(messageData);
           }
 
-          const existingChat = await this.prismaRepository.chat.findFirst({
-            where: { instanceId: this.instanceId, remoteJid: message.remoteJid },
-          });
+          // Without remoteJid, Prisma drops the filter and would reset the unread counter of an unrelated chat.
+          const existingChat = message.remoteJid
+            ? await this.prismaRepository.chat.findFirst({
+                where: { instanceId: this.instanceId, remoteJid: message.remoteJid },
+              })
+            : null;
 
           if (existingChat) {
             const chatToInsert = { remoteJid: message.remoteJid, instanceId: this.instanceId, unreadMessages: 0 };
@@ -1872,6 +1881,27 @@ export class BaileysStartupService extends ChannelStartupService {
     },
   };
 
+  /**
+   * Stores a message status update. An update that cannot be stored (missing chat or message, DB error) is logged
+   * and skipped, so it does not abort the rest of the event batch (receipts, presence, chats, contacts, groups).
+   */
+  private async saveMessageUpdate(
+    data: { keyId?: string; remoteJid?: string; messageId?: string } & Record<string, any>,
+  ) {
+    if (!data.remoteJid || !data.messageId) {
+      this.logger.warn(
+        `Message update not stored: missing ${data.remoteJid ? 'messageId' : 'remoteJid'} (keyId: ${data.keyId})`,
+      );
+      return;
+    }
+
+    try {
+      await this.prismaRepository.messageUpdate.create({ data: data as any });
+    } catch (error) {
+      this.logger.error(['Error storing message update', data.keyId, error?.message]);
+    }
+  }
+
   private eventHandler() {
     this.client.ev.process(async (events) => {
       this.eventProcessingQueue = this.eventProcessingQueue.then(async () => {
@@ -1884,16 +1914,30 @@ export class BaileysStartupService extends ChannelStartupService {
               const call = events.call[0];
 
               if (settings?.rejectCall && call.status == 'offer') {
-                this.client.rejectCall(call.id, call.from);
+                this.client.rejectCall(call.id, call.from).catch((error) => {
+                  this.logger.error(['Error rejecting call', error?.message, error?.stack]);
+                });
               }
 
               if (settings?.msgCall?.trim().length > 0 && call.status == 'offer') {
-                if (call.from.endsWith('@lid')) {
-                  call.from = await this.client.signalRepository.lidMapping.getPNForLID(call.from as string);
-                }
-                const msg = await this.client.sendMessage(call.from, { text: settings.msgCall });
+                // Use a local target so the CALL webhook keeps the original caller JID,
+                // and isolate failures so they don't abort the rest of the event batch.
+                try {
+                  let target = call.from;
+                  if (target?.endsWith('@lid')) {
+                    const pn = await this.client.signalRepository.lidMapping.getPNForLID(target);
+                    if (pn) target = pn;
+                  }
 
-                this.client.ev.emit('messages.upsert', { messages: [msg], type: 'notify' });
+                  if (target) {
+                    const msg = await this.client.sendMessage(target, { text: settings.msgCall });
+                    if (msg) {
+                      this.client.ev.emit('messages.upsert', { messages: [msg], type: 'notify' });
+                    }
+                  }
+                } catch (error) {
+                  this.logger.error(['Error sending msgCall', call.from, error?.message, error?.stack]);
+                }
               }
 
               this.sendDataWebhook(Events.CALL, call);
@@ -1944,11 +1988,10 @@ export class BaileysStartupService extends ChannelStartupService {
             if (events['presence.update']) {
               const payload = events['presence.update'];
 
-              if (settings?.groupsIgnore && payload.id.includes('@g.us')) {
-                return;
+              // Skip only this event; returning here would drop the rest of the batch.
+              if (!(settings?.groupsIgnore && payload.id?.includes('@g.us'))) {
+                this.sendDataWebhook(Events.PRESENCE_UPDATE, payload);
               }
-
-              this.sendDataWebhook(Events.PRESENCE_UPDATE, payload);
             }
 
             if (!settings?.groupsIgnore) {
