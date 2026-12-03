@@ -1650,13 +1650,19 @@ export class BaileysStartupService extends ChannelStartupService {
               continue;
             }
             message.messageId = findMessage.id;
+
+            // Some receipts (e.g. DELIVERY_ACK/READ of our own messages) arrive without remoteJid; the stored
+            // message knows its chat. Without it the MessageUpdate insert fails and aborts the whole event batch.
+            if (!message.remoteJid) {
+              message.remoteJid = (findMessage.key as { remoteJid?: string } | null)?.remoteJid;
+            }
           }
 
           if (update.message === null && update.status === undefined) {
             this.sendDataWebhook(Events.MESSAGES_DELETE, { ...key, status: 'DELETED' });
 
             if (this.configService.get<Database>('DATABASE').SAVE_DATA.MESSAGE_UPDATE)
-              await this.prismaRepository.messageUpdate.create({ data: message });
+              await this.saveMessageUpdate(message);
 
             if (this.configService.get<Chatwoot>('CHATWOOT').ENABLED && this.localChatwoot?.enabled) {
               this.chatwootService.eventWhatsapp(
@@ -1704,12 +1710,15 @@ export class BaileysStartupService extends ChannelStartupService {
           if (this.configService.get<Database>('DATABASE').SAVE_DATA.MESSAGE_UPDATE) {
             // eslint-disable-next-line @typescript-eslint/no-unused-vars
             const { message: _msg, ...messageData } = message;
-            await this.prismaRepository.messageUpdate.create({ data: messageData });
+            await this.saveMessageUpdate(messageData);
           }
 
-          const existingChat = await this.prismaRepository.chat.findFirst({
-            where: { instanceId: this.instanceId, remoteJid: message.remoteJid },
-          });
+          // Without remoteJid, Prisma drops the filter and would reset the unread counter of an unrelated chat.
+          const existingChat = message.remoteJid
+            ? await this.prismaRepository.chat.findFirst({
+                where: { instanceId: this.instanceId, remoteJid: message.remoteJid },
+              })
+            : null;
 
           if (existingChat) {
             const chatToInsert = { remoteJid: message.remoteJid, instanceId: this.instanceId, unreadMessages: 0 };
@@ -1871,6 +1880,27 @@ export class BaileysStartupService extends ChannelStartupService {
       });
     },
   };
+
+  /**
+   * Stores a message status update. An update that cannot be stored (missing chat or message, DB error) is logged
+   * and skipped, so it does not abort the rest of the event batch (receipts, presence, chats, contacts, groups).
+   */
+  private async saveMessageUpdate(
+    data: { keyId?: string; remoteJid?: string; messageId?: string } & Record<string, any>,
+  ) {
+    if (!data.remoteJid || !data.messageId) {
+      this.logger.warn(
+        `Message update not stored: missing ${data.remoteJid ? 'messageId' : 'remoteJid'} (keyId: ${data.keyId})`,
+      );
+      return;
+    }
+
+    try {
+      await this.prismaRepository.messageUpdate.create({ data: data as any });
+    } catch (error) {
+      this.logger.error(['Error storing message update', data.keyId, error?.message]);
+    }
+  }
 
   private eventHandler() {
     this.client.ev.process(async (events) => {
